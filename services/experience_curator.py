@@ -7,17 +7,20 @@ import re
 import uuid
 from datetime import datetime
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any, Dict, List, Optional
 
 from config import PATHS
+from services.security import current_principal, current_tenant_id
 
 
 class ExperienceCurator:
     """Persist reusable lessons without allowing autonomous code mutation."""
 
-    def __init__(self, base_dir: Optional[Path] = None) -> None:
+    def __init__(self, base_dir: Optional[Path] = None, *, task_lookup: Callable[[str], Optional[Dict[str, Any]]] | None = None) -> None:
         self.base_dir = base_dir or (PATHS["data"] / "agent_experience")
         self.base_dir.mkdir(parents=True, exist_ok=True)
+        self._task_lookup = task_lookup
 
     def propose(self, task: Dict[str, Any], evaluation: Dict[str, Any]) -> Dict[str, Any]:
         weakest = sorted(evaluation.get("components", []), key=lambda item: float(item.get("score") or 0))[:3]
@@ -36,6 +39,7 @@ class ExperienceCurator:
         experience_id = f"EXP-{uuid.uuid4().hex[:10].upper()}"
         record = {
             "experience_id": experience_id,
+            "tenant_id": current_tenant_id(),
             "status": "proposed",
             "title": self._title(task, weakest),
             "task_id": task.get("task_id"),
@@ -78,6 +82,8 @@ class ExperienceCurator:
                 record = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 continue
+            if not isinstance(record, dict) or record.get("experience_id") != path.stem or not self._visible(record):
+                continue
             if status and record.get("status") != status:
                 continue
             records.append(record)
@@ -86,13 +92,30 @@ class ExperienceCurator:
         return records
 
     def get(self, experience_id: str) -> Optional[Dict[str, Any]]:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", experience_id):
+            return None
         path = self._path(experience_id)
         if not path.exists():
             return None
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
             return None
+        if not isinstance(record, dict) or record.get("experience_id") != experience_id or not self._visible(record):
+            return None
+        return record
+
+    def _visible(self, record: Dict[str, Any]) -> bool:
+        if "tenant_id" in record:
+            return isinstance(record["tenant_id"], str) and record["tenant_id"] == current_tenant_id()
+        # Never assign unowned global files to the configured default tenant.
+        # Resolve only through the already tenant-scoped source task lookup.
+        task_id = record.get("task_id")
+        if self._task_lookup is None or not isinstance(task_id, str) or not task_id:
+            return False
+        task = self._task_lookup(task_id)
+        return (isinstance(task, dict) and task.get("task_id") == task_id
+                and task.get("tenant_id") == current_tenant_id())
 
     def review(self, experience_id: str, decision: str, reviewer: str, comment: str = "") -> Dict[str, Any]:
         record = self.get(experience_id)
@@ -102,9 +125,12 @@ class ExperienceCurator:
         if normalized not in {"approved", "rejected"}:
             raise ValueError("decision must be approved or rejected")
         record["status"] = normalized
+        record["tenant_id"] = current_tenant_id()
         record["review"] = {
             "decision": normalized,
-            "reviewer": reviewer.strip() or "human-reviewer",
+            "reviewer": current_principal().subject,
+            "reviewer_label": reviewer.strip(),
+            "reviewer_tenant_id": current_tenant_id(),
             "comment": comment.strip(),
             "reviewed_at": datetime.now().isoformat(),
         }

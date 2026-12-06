@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import threading
 import uuid
 from datetime import datetime
@@ -12,6 +13,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from config import PATHS, PROJECT_ROOT
 from services.evaluation_repository import EvaluationRunRepository
+from services.security import current_principal, current_tenant_id
 
 
 DEFAULT_SURFACES: Dict[str, List[str]] = {
@@ -88,6 +90,7 @@ class HarnessControlPlane:
         candidate_id = f"HC-{datetime.now().strftime('%Y%m%d')}-{uuid.uuid4().hex[:8].upper()}"
         record = {
             "candidate_id": candidate_id,
+            "tenant_id": current_tenant_id(),
             "proposal_id": proposal.get("proposal_id"),
             "title": proposal.get("title") or "未命名 Harness 候选",
             "hypothesis": proposal.get("action") or proposal.get("hypothesis") or "",
@@ -166,7 +169,7 @@ class HarnessControlPlane:
             self._write_candidate(candidate)
             self._append_event("candidate_evaluated", candidate_id, candidate["acceptance"])
             if not accepted:
-                self._append_jsonl(self.rejected_file, {"candidate_id": candidate_id, "at": candidate["updated_at"], "acceptance": candidate["acceptance"], "deltas": deltas})
+                self._append_jsonl(self.rejected_file, {"tenant_id": current_tenant_id(), "candidate_id": candidate_id, "at": candidate["updated_at"], "acceptance": candidate["acceptance"], "deltas": deltas})
         return candidate
 
     def evaluate_from_runs(
@@ -248,7 +251,8 @@ class HarnessControlPlane:
         candidate["status"] = "approved" if decision == "approve" else "rejected"
         candidate["decision"] = {
             "decision": decision,
-            "reviewer": reviewer or "Human Reviewer",
+            "reviewer": current_principal().subject,
+            "reviewer_label": reviewer,
             "comment": comment,
             "at": datetime.now().isoformat(),
         }
@@ -257,7 +261,7 @@ class HarnessControlPlane:
             self._write_candidate(candidate)
             self._append_event("human_review", candidate_id, candidate["decision"])
             if decision == "reject":
-                self._append_jsonl(self.rejected_file, {"candidate_id": candidate_id, **candidate["decision"]})
+                self._append_jsonl(self.rejected_file, {"tenant_id": current_tenant_id(), "candidate_id": candidate_id, **candidate["decision"]})
         return candidate
 
     def archive_candidate(self, candidate_id: str) -> bool:
@@ -265,7 +269,9 @@ class HarnessControlPlane:
         if not path.exists():
             return False
         with self._lock:
-            record = json.loads(path.read_text(encoding="utf-8"))
+            record = self.get_candidate(candidate_id)
+            if record is None:
+                return False
             record["status"] = "archived"
             record["updated_at"] = datetime.now().isoformat()
             target = self.archive_dir / path.name
@@ -279,22 +285,35 @@ class HarnessControlPlane:
         return True
 
     def get_candidate(self, candidate_id: str) -> Optional[Dict[str, Any]]:
+        if not re.fullmatch(r"HC-[0-9]{8}-[A-F0-9]{8}", candidate_id):
+            return None
         path = self._candidate_path(candidate_id)
         if not path.exists():
             return None
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
+            record = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return None
+        if not isinstance(record, dict) or record.get("candidate_id") != candidate_id or not self._visible(record):
+            return None
+        return record
+
+    @staticmethod
+    def _visible(record: Dict[str, Any]) -> bool:
+        if "tenant_id" in record:
+            return isinstance(record["tenant_id"], str) and record["tenant_id"] == current_tenant_id()
+        # Legacy global candidates have no trustworthy source-task ownership.
+        return current_principal().auth_method in {"internal", "local"}
 
     def list_candidates(self, limit: int = 30) -> List[Dict[str, Any]]:
         paths = sorted(self.candidate_dir.glob("*.json"), key=lambda item: item.stat().st_mtime, reverse=True)
         records: List[Dict[str, Any]] = []
-        for path in paths[: max(1, limit)]:
-            try:
-                records.append(json.loads(path.read_text(encoding="utf-8")))
-            except (OSError, json.JSONDecodeError):
-                continue
+        for path in paths:
+            record = self.get_candidate(path.stem)
+            if record is not None:
+                records.append(record)
+                if len(records) >= max(1, limit):
+                    break
         return records
 
     def summary(self) -> Dict[str, Any]:
@@ -356,6 +375,7 @@ class HarnessControlPlane:
             self.events_file,
             {
                 "event_id": f"HE-{uuid.uuid4().hex[:10].upper()}",
+                "tenant_id": current_tenant_id(),
                 "event_type": event_type,
                 "candidate_id": candidate_id,
                 "payload": payload,
@@ -371,4 +391,13 @@ class HarnessControlPlane:
     def _line_count(self, path: Path) -> int:
         if not path.exists():
             return 0
-        return sum(1 for line in path.read_text(encoding="utf-8").splitlines() if line.strip())
+        count = 0
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(record, dict) and self._visible(record):
+                    count += 1
+        return count

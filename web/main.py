@@ -67,7 +67,7 @@ agent_runtime = AgentRuntime(skill_registry, safety_gate)
 product_insights = ProductInsights(audit_repository, skill_registry)
 audit_delivery = AuditDeliveryService(audit_repository)
 evaluation_repository = EvaluationRunRepository()
-experience_curator = ExperienceCurator()
+experience_curator = ExperienceCurator(task_lookup=agent_runtime.get_task)
 evidence_analyzer = EvidenceAnalyzer()
 evidence_connectors = EvidenceConnectorService(evidence_analyzer)
 conversation_memory = ConversationMemory()
@@ -708,6 +708,7 @@ async def safety_check_api(request: SafetyGateRequest):
 @app.post("/api/agent/tasks")
 async def agent_task_create_api(request: AgentTaskRequest):
     context = dict(request.context or {})
+    context.pop("experience_lessons", None)
     lessons = experience_curator.relevant(request.objective)
     if lessons:
         context["experience_lessons"] = lessons
